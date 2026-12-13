@@ -121,14 +121,21 @@ function askPassword(prompt) {
   });
 }
 
+/** Întoarce 'da', 'mereu' sau 'nu'. Orice alt răspuns (inclusiv Enter gol) = 'nu'. */
 function askConfirmation(prompt) {
   return new Promise((resolve) => {
     rl.question(prompt, (answer) => {
       const a = answer.trim().toLowerCase();
-      resolve(a === 'da' || a === 'd' || a === 'yes' || a === 'y');
+      if (a === 'da' || a === 'd' || a === 'yes' || a === 'y') return resolve('da');
+      if (a === 'mereu' || a === 'm' || a === 'always') return resolve('mereu');
+      resolve('nu');
     });
   });
 }
+
+// Comenzi `bash` aprobate cu „mereu": potrivire EXACTĂ pe textul comenzii, doar în sesiunea curentă.
+// Nu există aprobare generală („toate comenzile") și nimic nu se scrie pe disc.
+const approvedCommands = new Set();
 
 // --- SSE parsing: acumulează conținut și tool_calls ---
 async function processStream(signal) {
@@ -180,7 +187,7 @@ async function processStream(signal) {
             firstContent = false;
           }
           content += visible;
-          process.stdout.write(visible);
+          process.stdout.write(renderer.sanitize(visible));
         }
       }
 
@@ -255,8 +262,18 @@ async function handleToolCalls(content, toolCallsList) {
     renderer.toolCall(tc.name, formatToolArgs(tc.name, args));
 
     let result;
-    if (needsConfirmation(tc.name)) {
-      const approved = await askConfirmation(renderer.confirmPrompt());
+    const isBash = tc.name === 'bash';
+    const preApproved = isBash && typeof args.command === 'string' && approvedCommands.has(args.command);
+    if (needsConfirmation(tc.name, args) && !preApproved) {
+      // Arată CE se aprobă: conținutul scris, respectiv textul înlocuit — nu doar calea.
+      if (tc.name === 'write_file') renderer.toolPreview(String(args.content ?? ''));
+      if (tc.name === 'edit_file') {
+        renderer.toolPreview('- ' + String(args.old_text ?? '').split('\n').join('\n- '), 12);
+        renderer.toolPreview('+ ' + String(args.new_text ?? '').split('\n').join('\n+ '), 12);
+      }
+      const answer = await askConfirmation(renderer.confirmPrompt(isBash));
+      if (answer === 'mereu' && isBash && typeof args.command === 'string') approvedCommands.add(args.command);
+      const approved = answer === 'da' || (answer === 'mereu' && isBash);
       if (!approved) {
         renderer.toolDenied();
         conversationHistory.push({
@@ -293,15 +310,16 @@ async function handleToolCalls(content, toolCallsList) {
 function formatToolArgs(name, args) {
   switch (name) {
     case 'bash':
-      return args.command || JSON.stringify(args);
+      return (args.command || JSON.stringify(args)) + (args.background ? '  [în fundal: rămâne pornit după CLI]' : '');
     case 'read_file':
-      return args.path || JSON.stringify(args);
+      return args.path ? path.resolve(String(args.path)) : JSON.stringify(args);
     case 'glob':
       return args.pattern + (args.path ? ` (în ${args.path})` : '');
+    // Calea ABSOLUTĂ rezolvată — cea în care se scrie efectiv, nu cea pe care a formulat-o modelul.
     case 'write_file':
-      return `${args.path} (${args.content?.length || 0} caractere)`;
+      return `${path.resolve(String(args.path))} (${args.content?.length || 0} caractere)`;
     case 'edit_file':
-      return args.path;
+      return path.resolve(String(args.path));
     default:
       return JSON.stringify(args);
   }
