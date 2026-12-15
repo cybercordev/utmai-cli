@@ -8,12 +8,25 @@ Cere un cont pe platforma UTM AI.
 
 ## Instalare
 
-Ai nevoie de **Node.js 18+**.
+Ai nevoie de **Node.js 18+**. Nu e nevoie de `git` sau de acces la vreun repo privat.
 
 ```bash
-npm install -g git+https://github.com/cybercordev/utmai-cli.git
+npm install -g https://github.com/cybercordev/utmai-cli/tarball/main
 utmai login
 ```
+
+## Actualizare
+
+O singură comandă, indiferent cum ai instalat:
+
+```bash
+utmai update
+```
+
+(sau `/update` din sesiune). Dacă ai deja ultima versiune, îți spune și se oprește. La pornire, CLI-ul te
+anunță discret când există o versiune nouă: verifică cel mult o dată pe zi, cu un singur `GET` pe
+`package.json`-ul acestui repo, fără nicio informație despre tine. Se oprește cu `UTMAI_NO_UPDATE_CHECK=1`.
+Versiunea instalată: `utmai --version`. Credențialele din `~/.utmai/` nu se ating la actualizare.
 
 Merge la fel pe Windows (PowerShell), macOS și Linux. Pe Windows, `npm` pune comanda `utmai` în
 `%APPDATA%\npm`, deja în `PATH` la o instalare obișnuită de Node.

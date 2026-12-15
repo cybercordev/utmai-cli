@@ -6,6 +6,7 @@ const path = require('path');
 const os = require('os');
 const chalk = require('chalk');
 const client = require('../lib/client');
+const updater = require('../lib/update');
 const config = require('../lib/config');
 const auth = require('../lib/auth');
 const { toolDefinitions, needsConfirmation } = require('../lib/tools');
@@ -435,12 +436,26 @@ async function runUpdate() {
   // și trăgea de acolo. Rulată dintr-o copie a monorepo-ului, îți repointa remote-ul repo-ului tău
   // spre un mirror public și trăgea peste el. Acum actualizăm DIN locul de unde a fost instalat
   // CLI-ul, pe remote-ul și ramura lui curentă, fără să atingem configurația git.
-  renderer.info('Actualizare UTM AI Code...');
+  renderer.info(`Actualizare UTM AI Code (acum ${updater.currentVersion()})...`);
   try {
+    if (updater.installKind() === 'npm') {
+      // Instalat global dintr-un pachet (cazul tipic pe Windows, fără repo): reinstalăm din repo-ul public.
+      // Nu cere git, nu ating nicio configurație. Credențialele din ~/.utmai rămân neatinse.
+      const latest = await updater.fetchLatestVersion();
+      if (latest && updater.compareVersions(latest, updater.currentVersion()) <= 0) {
+        renderer.info(`Ești la zi (${updater.currentVersion()}).`);
+        return;
+      }
+      renderer.info(`npm install -g ${updater.INSTALL_SPEC}`);
+      execSync(`npm install -g ${updater.INSTALL_SPEC}`, { stdio: 'inherit' });
+      updater.writeCache({ checkedAt: Date.now(), latest: latest || updater.currentVersion() });
+      renderer.info('Actualizare completă. Repornește CLI-ul.');
+      return;
+    }
     try {
       git('rev-parse --is-inside-work-tree');
     } catch {
-      renderer.error(`${installDir} nu este un repo git — actualizează-l cum l-ai instalat.`);
+      renderer.error(`${installDir} nu este un repo git și nu e o instalare npm — reinstalează: npm install -g ${updater.INSTALL_SPEC}`);
       return;
     }
     if (gitOr('status --porcelain', '')) {
@@ -462,8 +477,44 @@ async function runUpdate() {
   }
 }
 
+// Singurul model alternativ: `heretic` (fără refuzuri). Accesul îl decide serverul, nu clientul: pentru un
+// cont neautorizat primești refuz, iar CLI-ul revine pe modelul standard. Rămâne opt-in pe sesiune.
+const KNOWN_MODELS = ['heretic'];
+
+function setModelFromArg(arg) {
+  const a = (arg || '').trim().toLowerCase();
+  if (!a) {
+    renderer.info(`Model: ${client.getModel() || 'standard'}`);
+    return;
+  }
+  if (a === 'default' || a === 'standard') {
+    client.setModel(null);
+    renderer.info('Model: standard');
+    return;
+  }
+  if (!KNOWN_MODELS.includes(a)) {
+    renderer.error(`Model necunoscut: ${a}. Valori: ${KNOWN_MODELS.join(', ')}, standard.`);
+    return;
+  }
+  client.setModel(a);
+  renderer.info(`Model: ${a} — fără refuzuri, cu unelte locale (bash/write_file/edit_file). Acțiunile tot cer confirmare unde se aplică. /model standard revine.`);
+}
+
+/** `--model heretic` / `--model=heretic` la pornire. */
+function modelFromFlags() {
+  const a = process.argv.slice(2);
+  const i = a.indexOf('--model');
+  if (i >= 0) return a[i + 1];
+  const inline = a.find(x => x.startsWith('--model='));
+  return inline ? inline.slice('--model='.length) : undefined;
+}
+
 async function handleCommand(input) {
   const cmd = input.trim().toLowerCase();
+  if (cmd === '/model' || cmd.startsWith('/model ')) {
+    setModelFromArg(cmd.slice('/model'.length));
+    return true;
+  }
   switch (cmd) {
     case '/login':
       await authenticate({ force: true });
@@ -498,6 +549,10 @@ async function handleCommand(input) {
 // --- Help flag ---
 function checkFlags() {
   const args = process.argv.slice(2);
+  if (args.includes('--version') || args.includes('-v')) {
+    console.log(updater.currentVersion());
+    process.exit(0);
+  }
   if (args.includes('--help') || args.includes('-h')) {
     console.log(`
 ${chalk.bold.cyan('UTM AI Code')} — Asistent de programare CLI
@@ -508,11 +563,15 @@ ${chalk.bold('Utilizare:')}
   utmai login --name N Autentificare, numind cheia N (implicit: numele mașinii)
   utmai logout         Șterge credențialele locale
   utmai status         Cine ești, cu ce cheie și până când
+  utmai update         Actualizează CLI-ul (o singură comandă, pe orice instalare)
+  utmai --version      Versiunea instalată
+  utmai --model heretic  Pornește cu modelul heretic (doar conturi autorizate pe server)
 
 ${chalk.bold('Comenzi interactive:')}
   /new, /nou           Conversație nouă
   /login               Autentificare din nou (schimbă contul)
   /status              Starea sesiunii
+  /model [heretic|standard]  Arată sau schimbă modelul (heretic: doar conturi autorizate)
   /exit, /quit         Ieșire
   /help                Afișează comenzile disponibile
   /update              Actualizează CLI-ul (git pull --ff-only în directorul de instalare)
@@ -521,6 +580,7 @@ ${chalk.bold('Comenzi interactive:')}
 ${chalk.bold('Variabile de mediu:')}
   UTMAI_API_URL        URL-ul API-ului (default: https://utmai-api.cybercor.org)
   UTMAI_CLI_KEY        Cheia API, dacă nu vrei să fie salvată pe disc
+  UTMAI_NO_UPDATE_CHECK=1  Oprește notificarea de versiune nouă la pornire
 
 ${chalk.bold('Configurare:')}
   ~/.utmai/config.json       URL-ul API-ului
@@ -532,7 +592,10 @@ ${chalk.bold('Configurare:')}
 
 // Subcomenzi de shell: `utmai login` / `logout` / `status`. Rulează și ies, fără să pornească REPL-ul.
 async function runSubcommand() {
-  const cmd = process.argv.slice(2).find(a => !a.startsWith('-'));
+  // Valoarea unui steag (`--model heretic`, `--name N`) nu e subcomandă: o sărim, altfel `utmai --model heretic`
+  // se citea ca „comanda heretic".
+  const argv = process.argv.slice(2);
+  const cmd = argv.find((a, i) => !a.startsWith('-') && !['--model', '--name'].includes(argv[i - 1]));
   if (!cmd) return false;
 
   if (cmd === 'login') {
@@ -548,6 +611,11 @@ async function runSubcommand() {
   }
   if (cmd === 'status') {
     await showStatus();
+    rl.close();
+    process.exit(0);
+  }
+  if (cmd === 'update') {
+    await runUpdate();
     rl.close();
     process.exit(0);
   }
@@ -576,6 +644,12 @@ async function main() {
     rl.close();
     process.exit(1);
   }
+
+  const updateNotice = updater.checkInBackground();
+  if (updateNotice) renderer.info(updateNotice);
+
+  const flagModel = modelFromFlags();
+  if (flagModel !== undefined) setModelFromArg(flagModel);
 
   // Loop principal
   const promptForInput = () => {
